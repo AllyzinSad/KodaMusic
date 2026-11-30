@@ -496,6 +496,12 @@ object TrackMatcher {
         else -> EXPLICIT_EXACT
     }
 
+    /** A known release must agree before we silently replace the selected audio. */
+    internal fun matchesPlaybackAlbum(wanted: String?, got: String?): Boolean {
+        val requested = albumKey(wanted) ?: return true
+        return requested == albumKey(got)
+    }
+
     /** Punctuation, spacing and a trailing edition label are catalogue formatting, not release identity. */
     private fun albumKey(value: String?): String? {
         var text = value?.lowercase(Locale.ROOT)?.trim().orEmpty()
