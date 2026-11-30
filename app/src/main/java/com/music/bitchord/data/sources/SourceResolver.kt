@@ -145,39 +145,20 @@ object SourceResolver {
         val pinned = SourceRegistry.instance(configId)
         val active = SourceRegistry.activeForPlayback()
 
-        // The upgrade path: with lossless asked for and the pinned source
-        // unable to serve it, anything ranked above it that can is worth
-        // asking first. This is the whole reason the list is ordered — it is
-        // what makes "my own FLAC of this, if I have one, else stream it"
-        // expressible.
-        if (request is StreamRequest.Lossless && pinned?.kind?.canServeLossless != true) {
-            for (source in rankedAbove(configId, active)) {
-                if (!source.kind.canServeLossless) continue
-                val upgraded = matchAndStream(source, target, request) ?: continue
-                // Only a genuinely lossless answer is an upgrade. A source that
-                // *can* serve lossless but settled for a transcode of this
-                // particular track has not beaten the pinned source at anything
-                // — and returning its settle-for here jumped ahead of the
-                // track's own source, which is the one the user picked and may
-                // well hold something better. It falls through to the pinned
-                // source instead, and to [bestAcross] below if that fails.
-                if (upgraded.format.isLossless != true) continue
-                TrackLog.d(TAG, "lossless upgrade: '${target.title}' served by ${source.displayName}")
-                return upgraded
-            }
-        }
-
         if (pinned != null) {
             attempt(pinned) { pinned.stream(trackId, request) }
                 ?.let { return it.copy(sourceConfigId = pinned.configId) }
         }
+
+        if (!canMatchPlayback(target)) return null
 
         // Last resort. A track whose own source is down is still a track the
         // user asked for, and another source having it is not unlikely — this
         // is the difference between a dead server skipping the queue forward
         // and a dead server being invisible.
         val (fallbackSource, stream) =
-            bestAcross(active.filterNot { it.configId == configId }, target, request) ?: return null
+            bestAcross(active.filterNot { it.configId == configId }, target, request,
+                strictLength = true, requireSharedArtist = true) ?: return null
         TrackLog.d(TAG, "fallback: '${target.title}' served by ${fallbackSource.displayName}")
         return stream
     }
@@ -209,11 +190,12 @@ object SourceResolver {
         // Video rows always use YouTube's own stream unless the listener
         // explicitly converts the current item in the player. A module match
         // is another recording and can be a wrong song altogether.
-        if (target.title.isBlank() || target.isVideo) return null
+        if (!canMatchPlayback(target)) return null
         val active = SourceRegistry.activeForPlayback()
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
         val request = requestForNow()
-        val (source, stream) = bestAcross(rankedAbove(youtube.configId, active), target, request)
+        val (source, stream) = bestAcross(rankedAbove(youtube.configId, active), target, request,
+            strictLength = true, requireSharedArtist = true)
             ?: return null
         // Says what was found, not what the caller will do with it. This
         // line used to read "substituted" unconditionally, including for
@@ -253,12 +235,13 @@ object SourceResolver {
      * been pinned, so the ordinary resolve at playback time is untouched.
      */
     suspend fun prefetchSubstitute(target: TrackMatcher.Target): SourceStream? {
-        if (target.title.isBlank() || target.isVideo) return null
+        if (!canMatchPlayback(target)) return null
         val active = SourceRegistry.activeForPlayback()
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
         val quick = rankedAbove(youtube.configId, active).filter { it.kind.worthPrefetching }
         if (quick.isEmpty()) return null
-        val (source, stream) = bestAcross(quick, target, requestForNow()) ?: return null
+        val (source, stream) = bestAcross(quick, target, requestForNow(),
+            strictLength = true, requireSharedArtist = true) ?: return null
         TrackLog.d(
             TAG,
             "warmed: '${target.title}' from ${source.displayName} at ${stream.format.summary}",
@@ -666,6 +649,10 @@ object SourceResolver {
      * A config that isn't in [active] ranks last: it is disabled or incomplete,
      * and everything that *is* enabled is worth trying ahead of it.
      */
+    private fun canMatchPlayback(target: TrackMatcher.Target): Boolean =
+        !target.isVideo && target.title.isNotBlank() && target.artist.isNotBlank() &&
+            (target.durationSec ?: 0) > 0
+
     private fun rankedAbove(configId: String, active: List<MusicSource>): List<MusicSource> =
         active.indexOfFirst { it.configId == configId }
             .let { if (it < 0) active.size else it }
@@ -813,7 +800,11 @@ object SourceResolver {
             } ?: return null
             var matches = TrackMatcher.ranked(candidates, target)
             if (requireSharedArtist) {
-                matches = matches.filter { TrackMatcher.sharesArtist(target.artist, it.artist) }
+                matches = matches.filter {
+                    TrackMatcher.sharesArtist(target.artist, it.artist) &&
+                        TrackMatcher.matchesPlaybackAlbum(target.album, it.albumName)
+                }
+                if (TrackMatcher.hasConflictingAlbums(matches, target)) continue
             }
             // JioSaavn can return different audio under the same title and
             // artist on different releases. With no album on the requested
